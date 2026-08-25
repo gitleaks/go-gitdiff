@@ -15,20 +15,54 @@ const commitPrefix = "commit"
 // Parse parses a patch with changes to one or more files. Any content before
 // the first file is returned as the second value. If an error occurs while
 // parsing, it returns all files parsed before the error.
+//
+// A fragment that fails to parse ends the stream silently: the returned
+// channel closes exactly as it would at the end of a well-formed patch, so a
+// caller ranging over it cannot tell a complete patch from one abandoned
+// part-way through. Callers that need that distinction should use
+// [ParseWithErrors].
 func Parse(r io.Reader) (<-chan *File, error) {
+	files, errs := ParseWithErrors(r)
+	// Drained so the parse goroutine is never left blocked on an unread
+	// send; Parse's contract is unchanged, errors and all.
+	go func() {
+		for range errs {
+		}
+	}()
+	return files, nil
+}
+
+// ParseWithErrors is [Parse] with the mid-stream parse error surfaced.
+//
+// The returned error channel is buffered and yields at most one value: the
+// error that ended the parse, if one did. It is closed when parsing finishes,
+// so a caller that ranges over the file channel and then reads the error
+// channel sees nil for a patch that ended normally.
+//
+// This exists because the alternative is silence. A fragment that fails to
+// parse -- a malformed hunk header, say -- previously stopped the parse and
+// closed the file channel with no signal, which reads to a caller as a patch
+// that simply ended. Consumers that scan patch content therefore reported
+// success over the part they managed to read (see gitleaks#1338), which is the
+// worst shape of failure: nothing surfaces, and the answer is the reassuring
+// one.
+func ParseWithErrors(r io.Reader) (<-chan *File, <-chan error) {
 	p := newParser(r)
 	out := make(chan *File)
+	errCh := make(chan error, 1)
 
 	if err := p.Next(); err != nil {
 		close(out)
-		if err == io.EOF {
-			return out, nil
+		if err != io.EOF {
+			errCh <- err
 		}
-		return out, err
+		close(errCh)
+		return out, errCh
 	}
 
-	go func(out chan *File, r io.Reader) {
+	go func(out chan *File, errCh chan error, r io.Reader) {
 		defer close(out)
+		defer close(errCh)
 
 		ph := &PatchHeader{}
 		for {
@@ -55,6 +89,7 @@ func Parse(r io.Reader) (<-chan *File, error) {
 			} {
 				n, err := fn(file)
 				if err != nil {
+					errCh <- err
 					return
 				}
 				if n > 0 {
@@ -65,9 +100,9 @@ func Parse(r io.Reader) (<-chan *File, error) {
 			file.PatchHeader = ph
 			out <- file
 		}
-	}(out, r)
+	}(out, errCh, r)
 
-	return out, nil
+	return out, errCh
 }
 
 // TODO(bkeyes): consider exporting the parser type with configuration
